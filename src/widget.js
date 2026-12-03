@@ -235,7 +235,11 @@ function handleUpdate(d) {
     // Session-expired errors need user action, so don't add the retry hint there.
     const needsAction = /expired|log in/i.test(msg);
     setStatus(needsAction ? msg : `${msg} — retrying…`, 'error');
-    resetBars();
+    // A network blip shouldn't wipe good numbers: keep the last successful
+    // bars (same account only). The ↻ time beside the status still shows
+    // when they were fetched.
+    const keepLast = !needsAction && lastData && lastData.accountId === d.accountId;
+    if (!keepLast) resetBars();
     return;
   }
 

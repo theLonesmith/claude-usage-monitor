@@ -78,6 +78,8 @@ const COFFEE_URL = 'https://buymeacoffee.com/lonesmith';
 // real login. File shape: either one payload used for every account, or
 // { "<accountId>": payload, ... } keyed by account id. Inert unless set.
 const MOCK = process.env.CUM_MOCK_USAGE || null;
+let mockTimeoutsLeft = +(process.env.CUM_MOCK_TIMEOUTS || 0);
+let mockServedOnce   = false;
 
 function mockUsageFor(acctId) {
   const all = safeReadJSON(MOCK, {});
@@ -447,6 +449,8 @@ function friendlyNetError(rawMsg) {
   if (/ERR_INTERNET_DISCONNECTED|ERR_NETWORK_CHANGED/i.test(s))      return 'No internet connection';
   if (/ERR_NAME_NOT_RESOLVED|ERR_NAME_RESOLUTION_FAILED/i.test(s))   return 'No internet connection';
   if (/ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(s))             return 'Connection timed out';
+  // apiFetch's own 12 s limit (AbortSignal.timeout) rejects with this message
+  if (/aborted due to timeout|TimeoutError/i.test(s))                 return 'Connection timed out';
   if (/net::/i.test(s))                                               return 'Disconnected';
   // Non-network errors (unexpected API response, JSON parse failure, etc.)
   return s.length > 80 ? s.slice(0, 77) + '…' : s;
@@ -474,7 +478,14 @@ async function fetchOrgId(ses) {
 }
 
 async function fetchUsage(ses, orgId, acctId) {
-  if (MOCK) return { data: mockUsageFor(acctId), err: null };
+  if (MOCK) {
+    // Dev-only: CUM_MOCK_TIMEOUTS=N makes the N mock fetches after the first
+    // successful one fail the way a real 12 s timeout does, to exercise the
+    // retry and the keep-last-bars error display.
+    if (mockServedOnce && mockTimeoutsLeft > 0) { mockTimeoutsLeft--; return { data: null, err: 'The operation was aborted due to timeout' }; }
+    mockServedOnce = true;
+    return { data: mockUsageFor(acctId), err: null };
+  }
   try {
     const r = await apiFetch(ses, `https://claude.ai/api/organizations/${orgId}/usage`);
     if (r.status === 403) return { data: null, err: '403' };
@@ -915,7 +926,15 @@ async function poll() {
     }).catch(() => {});
   }
 
-  const { data, err } = await fetchUsage(ses, acct.org_id, acct.id);
+  let { data, err } = await fetchUsage(ses, acct.org_id, acct.id);
+
+  // A one-off slow or dropped request (timeout, network blip) usually succeeds
+  // on a second try, so retry once after a short pause before showing an error.
+  // A 403 needs the user to log in again, so it is never retried.
+  if (err && err !== '403' && cfg.active_account === acct.id) {
+    await new Promise(r => setTimeout(r, 5000));
+    if (cfg.active_account === acct.id) ({ data, err } = await fetchUsage(ses, acct.org_id, acct.id));
+  }
 
   // If the user switched accounts while this fetch was in flight, drop the
   // result — otherwise account A's numbers would land in account B's widget

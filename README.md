@@ -33,6 +33,7 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
 - **Extra usage bar** — shows your pay-per-use spend when that's enabled on your account
 - **One-click login** — logs in to Claude.ai directly inside the app
 - **Automatic update alerts** — lets you know when a new version is available (toggle in Settings)
+- **Rides out network blips** — a slow or dropped connection is retried automatically, and your last usage numbers stay on screen instead of going blank *(new in 1.0.4)*
 
 ---
 
@@ -82,6 +83,9 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
 
 **"Not logged in" right after logging in**
 → The login window may not have caught the session. Close it and try again, making sure to complete the full login and reach the Claude.ai main page.
+
+**"Connection timed out — retrying…"**
+→ Claude.ai took too long to answer (a busy server, a Wi-Fi hiccup, or your PC just woke from sleep). Nothing is wrong with the app: it retries on its own, keeps showing your last numbers in the meantime, and the message clears once a check goes through. Versions before 1.0.4 showed this as *"The operation was aborted due to timeout"* and blanked the bars.
 
 **Session expired message**
 → Claude.ai sessions expire periodically. Click Login — it takes a few seconds.
