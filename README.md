@@ -52,11 +52,7 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
     </td>
   </tr>
   <tr>
-    <td align="center" width="50%">
-      <img src="screenshots/1-tray-menu.png" alt="Tray Menu"/><br/>
-      <sub><b>System tray menu</b></sub>
-    </td>
-    <td align="center" width="50%">
+    <td align="center" colspan="2">
       <img src="screenshots/6-login-screen.png" alt="Login Screen"/><br/>
       <sub><b>Login screen</b></sub>
     </td>
