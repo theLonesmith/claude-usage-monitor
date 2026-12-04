@@ -326,7 +326,13 @@ function renderBars() {
 
   const visible = [showS, showW, showF, showE].filter(Boolean).length;
   noBars.classList.toggle('hidden', visible !== 0);
-  window.claude.resizeForBars(visible === 0 ? 170 : 130 + 50 * visible);
+  // Each bar is really ~66px tall with its reset line, so 130 + 50/bar ran
+  // short at four bars and clipped the bottom text. Grow to what the bars
+  // actually need; smaller layouts keep their usual size.
+  const barsBottom = document.querySelector('#view-bars .bars').getBoundingClientRect().bottom;
+  const footerH    = window.innerHeight - document.querySelector('.footer').getBoundingClientRect().top;
+  const needed     = Math.ceil(barsBottom + footerH + 6);
+  window.claude.resizeForBars(Math.max(visible === 0 ? 170 : 130 + 50 * visible, needed));
 }
 
 function setBar(which, frac) {
