@@ -59,7 +59,7 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
   </tr>
   <tr>
     <td align="center" colspan="2">
-      <video src="https://github.com/user-attachments/assets/6873df67-fb4a-4ac9-aa46-e38c8e96e1ce" controls width="100%"></video><br/>
+      <video src="https://github.com/user-attachments/assets/7840cdb9-2952-483d-abe6-4211fc4fc04a" controls width="100%"></video><br/>
       <sub><b>Claude Usage Monitor in action</b></sub>
     </td>
   </tr>
