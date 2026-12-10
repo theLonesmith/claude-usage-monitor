@@ -13,6 +13,7 @@ let bannerTimer      = null;
 let viewMode         = 'bars'; // always starts as 'bars' on every launch
 let lastData         = null;   // last successful usage payload — re-rendered when toggles change
 let resetBannerShown = undefined;  // banner state at the last render (undefined until first data)
+let resetBannerH     = 0;          // banner height at the last render
 
 // ── DOM refs ──────────────────────────────────────────────────────────────
 const sFill       = document.getElementById('s-fill');
@@ -68,11 +69,20 @@ const btnViewToggle    = document.getElementById('btn-view-toggle');
 window.claude.onUsageUpdate(handleUpdate);
 window.claude.onLoginSuccess(() => setStatus('Connected ✓', 'ok'));
 
+// The automatic update check found a newer version → show it in the top
+// banner. (Before the first data arrives, the next poll's payload carries it.)
+window.claude.onUpdateAvailable(v => {
+  if (!lastData) return;
+  lastData.updateVersion = v;
+  renderBars();
+});
+
 // Tracked-window toggles flipped in Settings → re-render the bars from the
 // last data immediately instead of waiting for the next poll.
 window.claude.onConfigChanged(newCfg => {
   cfg = newCfg;
   if (cfg.reset_alerts_enabled === false && lastData) lastData.resetAlerts = [];
+  if (cfg.check_for_updates === false && lastData) lastData.updateVersion = null;
   renderBars();
   renderAccountUI();
 });
@@ -329,14 +339,17 @@ function renderBars() {
   // Untracked windows shouldn't raise the limit banner either
   updateLimitBanner(showS ? s : null, showW ? w : null, showF ? fable : null);
 
-  renderResets(d.resetHeld || [], d.resetAlerts || []);
+  renderResets(d.resetHeld || [], d.resetAlerts || [], d.updateVersion || null);
 
   // When the reset banner appears or goes away, the window grows or shrinks
   // from the TOP so its bottom edge stays put. The first render with data is
   // a normal resize, so a banner present at launch doesn't shift the widget.
+  // A banner that stays up but gains or loses a row counts as a change too.
   const bannerNow    = !resetBanner.classList.contains('hidden');
-  const anchorBottom = resetBannerShown !== undefined && bannerNow !== resetBannerShown;
-  if (lastData || resetBannerShown !== undefined) resetBannerShown = bannerNow;
+  const bannerH      = bannerNow ? resetBanner.offsetHeight : 0;
+  const anchorBottom = resetBannerShown !== undefined &&
+    (bannerNow !== resetBannerShown || bannerH !== resetBannerH);
+  if (lastData || resetBannerShown !== undefined) { resetBannerShown = bannerNow; resetBannerH = bannerH; }
 
   const visible = [showS, showW, showF, showE].filter(Boolean).length;
   noBars.classList.toggle('hidden', visible !== 0);
@@ -353,34 +366,73 @@ function renderBars() {
 // Held resets: one line per kind below the bars ("Fable reset ×2 · expires
 // Mar 9, 2027"). Alerts: the banner above the bars. Built with textContent —
 // the text comes from API data and must never be parsed as markup.
-function renderResets(held, alerts) {
+function renderResets(held, alerts, updateVersion) {
   resetHeldEl.innerHTML = '';
-  for (const line of held) {
+  for (const { text: line, soon } of held) {
     const row  = document.createElement('div');
     const dot  = line.indexOf(' · ');
     const kind = document.createElement('span');
     kind.className   = 'reset-kind';
     kind.textContent = dot >= 0 ? line.slice(0, dot) : line;
     row.appendChild(kind);
-    if (dot >= 0) row.appendChild(document.createTextNode(line.slice(dot)));
+    if (dot >= 0) {
+      // Expiry within 7 days → orange instead of gray
+      const exp = document.createElement('span');
+      if (soon) exp.className = 'reset-soon';
+      exp.textContent = line.slice(dot);
+      row.appendChild(exp);
+    }
     resetHeldEl.appendChild(row);
   }
   resetHeldEl.classList.toggle('hidden', held.length === 0);
 
   resetBannerText.innerHTML = '';
+  if (updateVersion) {
+    const row  = document.createElement('div');
+    row.textContent = `Claude Usage Monitor v${updateVersion} is available · `;
+    const link = document.createElement('a');
+    link.className   = 'banner-link';
+    link.href        = '#';
+    link.textContent = 'Download';
+    link.addEventListener('click', e => { e.preventDefault(); window.claude.openUpdatePage(); });
+    row.appendChild(link);
+    // With reset alerts below it, the ✕ closes only those; this row gets its
+    // own way out so one doesn't take the other with it.
+    if (alerts.length) {
+      const hide = document.createElement('a');
+      hide.className   = 'banner-row-x';
+      hide.href        = '#';
+      hide.title       = 'Hide this update notice';
+      hide.textContent = '✕';
+      hide.addEventListener('click', e => { e.preventDefault(); dismissUpdateNotice(); });
+      row.appendChild(hide);
+    }
+    resetBannerText.appendChild(row);
+  }
   for (const a of alerts) {
     const row = document.createElement('div');
     row.textContent = a.text;
     resetBannerText.appendChild(row);
   }
-  resetBanner.classList.toggle('hidden', alerts.length === 0);
+  resetBanner.classList.toggle('hidden', alerts.length === 0 && !updateVersion);
 }
 
+function dismissUpdateNotice() {
+  if (!lastData || !lastData.updateVersion) return;
+  window.claude.dismissUpdate(lastData.updateVersion);
+  lastData.updateVersion = null;
+  renderBars();
+}
+
+// ✕ closes the reset alerts; when the banner holds only the update notice,
+// it closes that instead.
 document.getElementById('reset-banner-x').addEventListener('click', () => {
-  const alerts = (lastData && lastData.resetAlerts) || [];
-  if (alerts.length) window.claude.dismissResetAlerts(lastData.accountId, alerts.map(a => a.key));
-  if (lastData) lastData.resetAlerts = [];
-  renderBars();   // hides the banner and shrinks the window back
+  if (!lastData) return;
+  const alerts = lastData.resetAlerts || [];
+  if (!alerts.length) { dismissUpdateNotice(); return; }
+  window.claude.dismissResetAlerts(lastData.accountId, alerts.map(a => a.key));
+  lastData.resetAlerts = [];
+  renderBars();   // drops those rows and resizes the window
 });
 
 function setBar(which, frac) {

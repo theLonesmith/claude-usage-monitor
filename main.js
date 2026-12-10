@@ -64,6 +64,7 @@ const DEFAULTS = {
   refresh_interval:      60,
   history_view:          '8h',    // renamed from '24h' (the label was always "8h")
   check_for_updates:     true,    // check GitHub releases on startup
+  update_dismissed:      '',      // version whose "update available" banner was closed
   reset_alerts_enabled:  true,    // in-widget banner for new / expiring limit resets
   reset_state:           {},      // { <accountId>: { seen: [grantId], dismissed: ['new:<id>' | 'expiry:<id>'] } }
   onboarding_shown:      false,   // one-time welcome screen after first login
@@ -454,6 +455,8 @@ function friendlyNetError(rawMsg) {
   // apiFetch's own 12 s limit (AbortSignal.timeout) rejects with this message
   if (/aborted due to timeout|TimeoutError/i.test(s))                 return 'Connection timed out';
   if (/net::/i.test(s))                                               return 'Disconnected';
+  // Cloudflare's bot check page in front of claude.ai (see read403)
+  if (s === 'blocked')                                                return 'Claude.ai is busy';
   // Non-network errors (unexpected API response, JSON parse failure, etc.)
   return s.length > 80 ? s.slice(0, 77) + '…' : s;
 }
@@ -468,11 +471,22 @@ async function apiFetch(ses, url) {
   return ses.fetch(url, { headers: BASE_HDR, signal: AbortSignal.timeout(12000) });
 }
 
+// claude.ai answers 403 for two very different reasons: its own "this login
+// is no good" (a JSON error such as account_session_invalid), and Cloudflare's
+// bot check page ("Just a moment...", HTML) that sits in front of it now and
+// then. Only the first means the user must log in again; the second passes
+// by itself, so it is reported as 'blocked' and handled like a network blip.
+async function read403(r) {
+  const body = await r.text().catch(() => '');
+  const isAuth = /^\s*\{/.test(body) && /permission_error|authentication_error|session/i.test(body);
+  return { err: isAuth ? '403' : 'blocked', body };
+}
+
 async function fetchOrgId(ses) {
   if (MOCK) return { orgId: 'mock-org', err: null };
   try {
     const r = await apiFetch(ses, 'https://claude.ai/api/organizations');
-    if (r.status === 403) return { orgId: null, err: '403' };
+    if (r.status === 403) return { orgId: null, ...(await read403(r)) };
     const d = await r.json();
     if (Array.isArray(d) && d.length) return { orgId: d[0].uuid, err: null };
     return { orgId: null, err: 'No organizations found' };
@@ -492,7 +506,7 @@ async function fetchUsage(ses, orgId, acctId) {
     // cedar_ember=1 asks claude.ai to include the account's limit-reset grants
     // (the "Limit resets" list on its Usage settings page) in the same payload.
     const r = await apiFetch(ses, `https://claude.ai/api/organizations/${orgId}/usage?cedar_ember=1`);
-    if (r.status === 403) return { data: null, err: '403' };
+    if (r.status === 403) return { data: null, ...(await read403(r)) };
     return { data: await r.json(), err: null };
   } catch (e) { return { data: null, err: e.message }; }
 }
@@ -784,7 +798,9 @@ function resetSummaryLines(grants) {
       const ends  = e.ends.sort((a, b) => Date.parse(a) - Date.parse(b));
       const mixed = new Set(ends.map(x => expiryStr(x))).size > 1;
       const exp   = ends.length ? ` · ${mixed ? 'first expires' : 'expires'} ${expiryStr(ends[0])}` : '';
-      return `${e.kind} reset${e.count > 1 ? ` ×${e.count}` : ''}${exp}`;
+      // soon: the (first) expiry is within 7 days → the widget shows it in orange
+      const soon  = ends.length > 0 && Date.parse(ends[0]) - Date.now() <= 7 * 864e5;
+      return { text: `${e.kind} reset${e.count > 1 ? ` ×${e.count}` : ''}${exp}`, soon };
     });
 }
 
@@ -891,28 +907,32 @@ function maybeNotify(s, w) {
   // the checks below skip it.
   if (!cfg.track_session) s = null;
   if (!cfg.track_weekly)  w = null;
-  const checks = [
-    { key: `s_${cfg.session_danger_pct}`, frac: s, pct: cfg.session_danger_pct, label: 'Session' },
-    { key: `s_${cfg.session_warn_pct}`,   frac: s, pct: cfg.session_warn_pct,   label: 'Session' },
-    { key: `w_${cfg.weekly_danger_pct}`,  frac: w, pct: cfg.weekly_danger_pct,  label: 'Weekly'  },
-    { key: `w_${cfg.weekly_warn_pct}`,    frac: w, pct: cfg.weekly_warn_pct,    label: 'Weekly'  },
+  const windows = [
+    { prefix: 's', frac: s, label: 'Session', pcts: [cfg.session_danger_pct, cfg.session_warn_pct] },
+    { prefix: 'w', frac: w, label: 'Weekly',  pcts: [cfg.weekly_danger_pct,  cfg.weekly_warn_pct]  },
   ];
-  for (const c of checks) {
-    if (c.frac === null) continue;
-    const over = c.frac * 100 >= c.pct;
-    if (over && !notified[c.key]) {
-      new Notification({
-        title: 'Claude Usage Monitor',
-        body:  `${c.label} usage reached ${c.pct}% (now at ${Math.round(c.frac * 100)}%)`,
-        // Large icon shown inside the toast body. The small top-bar icon is
-        // resolved by Windows from the Start Menu shortcut whose AppUserModelId
-        // matches app.setAppUserModelId(...) below — this only works when the
-        // app is installed via the NSIS build, not in `npm start` dev mode.
-        icon:  path.join(ASSETS, 'icon.png'),
-      }).show();
-      notified[c.key] = true;
-    } else if (!over) {
-      notified[c.key] = false;
+  for (const win of windows) {
+    if (win.frac === null) continue;
+    // Highest threshold first. Once usage is past one, every lower threshold
+    // counts as heard: jumping straight to 95% (switching accounts, starting
+    // up, a big jump between polls) plays only the 95% alert, not 75% too.
+    let higherCrossed = false;
+    for (const pct of [...new Set(win.pcts)].sort((a, b) => b - a)) {
+      const key = `${win.prefix}_${pct}`;
+      if (win.frac * 100 < pct) { notified[key] = false; continue; }
+      if (!notified[key] && !higherCrossed) {
+        new Notification({
+          title: 'Claude Usage Monitor',
+          body:  `${win.label} usage reached ${pct}% (now at ${Math.round(win.frac * 100)}%)`,
+          // Large icon shown inside the toast body. The small top-bar icon is
+          // resolved by Windows from the Start Menu shortcut whose AppUserModelId
+          // matches app.setAppUserModelId(...) below — this only works when the
+          // app is installed via the NSIS build, not in `npm start` dev mode.
+          icon:  path.join(ASSETS, 'icon.png'),
+        }).show();
+      }
+      notified[key]  = true;
+      higherCrossed = true;
     }
   }
 }
@@ -927,6 +947,14 @@ function maybeNotify(s, w) {
 
 const GITHUB_RELEASES_API = 'https://api.github.com/repos/theLonesmith/claude-usage-monitor/releases/latest';
 const GITHUB_RELEASES_URL = 'https://github.com/theLonesmith/claude-usage-monitor/releases/latest';
+
+let availableUpdate = null;   // newer version found by the automatic check
+
+// The version the widget banner should announce, or null.
+function updateNotice() {
+  return availableUpdate && cfg.check_for_updates && cfg.update_dismissed !== availableUpdate
+    ? availableUpdate : null;
+}
 
 async function checkForUpdates(silent = true) {
   // silent = true  → auto-check at startup: only show dialog if update found
@@ -976,7 +1004,17 @@ async function checkForUpdates(silent = true) {
       return;
     }
 
-    // Newer version available — always show regardless of silent flag.
+    // Newer version found by the automatic check: no pop-up, just the banner
+    // at the top of the widget (with a Download link), until the user closes
+    // it for this version.
+    if (silent) {
+      availableUpdate = latest;
+      const v = updateNotice();
+      if (v) widgetWin?.webContents.send('update-available', v);
+      return;
+    }
+
+    // Manual check from the tray: answer with the full pop-up.
     // Pull the release notes from the GitHub release body so the dialog can tell
     // the user WHY they should update (e.g. "Bug fixes"). Whatever you type into
     // the release description on GitHub shows up here. Falls back cleanly if the
@@ -1015,13 +1053,74 @@ async function checkForUpdates(silent = true) {
 //  Core poll
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function poll() {
+// A claude.ai 403 is NOT proof the login is gone: a Cloudflare check, a
+// cached org id that no longer fits, or two requests overlapping while the
+// session cookie is being renewed can all answer 403 for a login that still
+// works. So a 403 never deletes the account's cookies (that used to log the
+// account out for good on any one-off 403). The reply is written to
+// auth-403.log so the real cause can be read later.
+function logAuth403(acct, where, body) {
+  try {
+    const f = path.join(USER_DATA, 'auth-403.log');
+    if (fs.existsSync(f) && fs.statSync(f).size > 64 * 1024) fs.unlinkSync(f);
+    const text = String(body || '').replace(/\s+/g, ' ').slice(0, 400);
+    fs.appendFileSync(f, `${new Date().toISOString()} ${acct.id} ${where}: ${text}\n`, 'utf8');
+  } catch (_) {}
+}
+
+// One poll at a time per account. Switching accounts reloads the widget,
+// which starts polling AND asks for a refresh — without this, two requests
+// for the same login went out together.
+let pollRunning = null;   // { acctId, gen, promise }
+
+// Bumped on every account switch and login. A poll started before the bump
+// is out of date: it may finish, but it sends nothing and changes nothing,
+// and it no longer blocks the fresh poll that follows.
+let pollGen = 0;
+function bumpPollGen() { pollGen++; }
+
+// Accounts whose last check came back 403 even after the recheck. Their
+// cookies are kept, but Settings lists them as logged out (so its Log in
+// button shows) until a poll succeeds again or the user logs in.
+const authFailed = new Set();
+const EXPIRED_MSG = 'Session expired — open Settings to log in again';
+
+function poll() {
+  const acctId = cfg.active_account;
+  if (pollRunning && pollRunning.acctId === acctId && pollRunning.gen === pollGen) return pollRunning.promise;
+  const promise = pollOnce().finally(() => {
+    if (pollRunning && pollRunning.promise === promise) pollRunning = null;
+  });
+  pollRunning = { acctId, gen: pollGen, promise };
+  return promise;
+}
+
+// Record whether the account's login works, and refresh the Settings list
+// when that changes.
+function markAuth(acct, ok) {
+  const changed = ok ? authFailed.delete(acct.id) : !authFailed.has(acct.id);
+  if (!ok) authFailed.add(acct.id);
+  if (changed) broadcastAccounts();
+}
+
+function showExpired(acct) {
+  markAuth(acct, false);
+  widgetWin?.webContents.send('usage-update', { status: 'error', accountId: acct.id, message: EXPIRED_MSG });
+  const acctTip = cfg.accounts.length > 1 ? ` — ${acct.label}` : '';
+  tray?.setToolTip(`Claude Usage Monitor${acctTip} — session expired`);
+}
+
+async function pollOnce() {
   if (isInLoginFlow) return;
 
   const acct = activeAccount();
   const ses  = sesFor(acct);
+  const gen  = pollGen;
+  // Still the poll that matters: same account, no switch or login since it began
+  const live = () => gen === pollGen && cfg.active_account === acct.id && !isInLoginFlow;
 
   const loggedIn = await isLoggedIn(acct);
+  if (!live()) return;
   if (!loggedIn) {
     widgetWin?.webContents.send('usage-update', { status: 'no_session', accountId: acct.id });
     tray?.setToolTip('Claude Usage Monitor — not logged in');
@@ -1030,14 +1129,13 @@ async function poll() {
 
   if (!acct.org_id) {
     widgetWin?.webContents.send('usage-update', { status: 'connecting', accountId: acct.id });
-    const { orgId, err } = await fetchOrgId(ses);
+    const { orgId, err, body } = await fetchOrgId(ses);
+    if (!live()) return;
     if (orgId) { acct.org_id = orgId; saveConfig(); }
     else {
-      if (err === '403') await doLogout(acct);
-      widgetWin?.webContents.send('usage-update', {
-        status: 'error', accountId: acct.id,
-        message: err === '403' ? 'Session expired — please log in again' : friendlyNetError(err),
-      });
+      if (err === 'blocked') logAuth403(acct, 'organizations-cloudflare', body);
+      if (err === '403') { logAuth403(acct, 'organizations', body); showExpired(acct); }
+      else widgetWin?.webContents.send('usage-update', { status: 'error', accountId: acct.id, message: friendlyNetError(err) });
       return;
     }
   }
@@ -1054,29 +1152,49 @@ async function poll() {
     }).catch(() => {});
   }
 
-  let { data, err } = await fetchUsage(ses, acct.org_id, acct.id);
+  let { data, err, body } = await fetchUsage(ses, acct.org_id, acct.id);
+  if (err === 'blocked') logAuth403(acct, 'usage-cloudflare', body);
+
+  // 403 on /usage: look the org up again (the cached one may be stale) and
+  // try once more before telling the user anything. Skipped for an account
+  // already known to be failing, so a dead login isn't hammered every poll.
+  if (err === '403' && live()) {
+    logAuth403(acct, 'usage', body);
+    if (!authFailed.has(acct.id)) {
+      await new Promise(r => setTimeout(r, 2000));
+      const o = live() ? await fetchOrgId(ses) : { orgId: null, err: null };
+      if (o.orgId) {
+        if (o.orgId !== acct.org_id) { acct.org_id = o.orgId; saveConfig(); }
+        ({ data, err, body } = await fetchUsage(ses, acct.org_id, acct.id));
+        if (err === '403') logAuth403(acct, 'usage-retry', body);
+      } else if (o.err === '403') {
+        logAuth403(acct, 'organizations-recheck', o.body);
+      }
+    }
+  }
 
   // A one-off slow or dropped request (timeout, network blip) usually succeeds
   // on a second try, so retry once after a short pause before showing an error.
   // A 403 needs the user to log in again, so it is never retried.
-  if (err && err !== '403' && cfg.active_account === acct.id) {
+  if (err && err !== '403' && live()) {
     await new Promise(r => setTimeout(r, 5000));
-    if (cfg.active_account === acct.id) ({ data, err } = await fetchUsage(ses, acct.org_id, acct.id));
+    if (live()) ({ data, err } = await fetchUsage(ses, acct.org_id, acct.id));
   }
 
-  // If the user switched accounts while this fetch was in flight, drop the
-  // result — otherwise account A's numbers would land in account B's widget
-  // and history file.
-  if (cfg.active_account !== acct.id) return;
+  // If the user switched accounts (or logged in) while this fetch was in
+  // flight, drop the result — otherwise account A's numbers would land in
+  // account B's widget and history file.
+  if (!live()) return;
 
+  if (err === '403') { showExpired(acct); return; }
   if (err) {
-    if (err === '403') { await doLogout(acct); }
     widgetWin?.webContents.send('usage-update', {
-      status:  'error', accountId: acct.id,
-      message: err === '403' ? 'Session expired — please log in again' : friendlyNetError(err),
+      status: 'error', accountId: acct.id, message: friendlyNetError(err),
     });
     return;
   }
+
+  markAuth(acct, true);
 
   // Dev-only: dump the raw /usage payload to disk so unrecognized window keys
   // (e.g. whatever Anthropic calls the Fable window this week) can be
@@ -1117,6 +1235,7 @@ async function poll() {
   widgetWin?.webContents.send('usage-update', {
     status: 'ok', s, w, fable, resets, weeklyResets, extraUsage,
     sessionResetsAt, weeklyResetsAt, resetHeld, resetAlerts,
+    updateVersion: updateNotice(),
     accountId: acct.id,
     updatedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     point: newPoint,   // single new sample (or null) — renderer appends locally
@@ -1145,10 +1264,21 @@ function stopPolling() {
 // and the previously active account is restored.
 let pendingNewAccount = null;   // { id, prevActiveId }
 
+// The user asked to log in again. If claude.ai has been refusing this
+// account's login, clear the dead cookies first, so the login window starts
+// clean instead of "finishing" at once on the stale session.
+async function loginActiveAccount() {
+  if (isInLoginFlow) return;
+  const acct = activeAccount();
+  if (authFailed.has(acct.id)) await doLogout(acct);
+  navigateToLogin();
+}
+
 function navigateToLogin() {
   if (isInLoginFlow) return;
   isInLoginFlow = true;
   stopPolling();
+  bumpPollGen();
 
   const acct = activeAccount();
   const ses  = sesFor(acct);
@@ -1304,6 +1434,8 @@ function navigateToLogin() {
 
 async function onLoginSuccess(acct) {
   isInLoginFlow = false;
+  bumpPollGen();
+  authFailed.delete(acct.id);
   pendingNewAccount = null;
   acct.org_id = '';
   saveConfig();
@@ -1548,6 +1680,7 @@ async function switchAccount(id) {
   if (isInLoginFlow) return;
   if (id === cfg.active_account || !getAccount(id)) return;
   stopPolling();
+  bumpPollGen();
   resetHistoryCache();      // flush the outgoing account's samples first
   notified = {};
   cfg.active_account = id;
@@ -1563,6 +1696,7 @@ async function addAccount() {
   pendingNewAccount = { id, prevActiveId: cfg.active_account };
   cfg.accounts.push(acct);
   stopPolling();
+  bumpPollGen();
   resetHistoryCache();
   notified = {};
   cfg.active_account = id;
@@ -1638,7 +1772,7 @@ function registerIPC() {
   // Per-account login state for the settings account list
   ipcMain.handle('get-accounts-status', async () => {
     const out = [];
-    for (const a of cfg.accounts) out.push({ id: a.id, loggedIn: await isLoggedIn(a) });
+    for (const a of cfg.accounts) out.push({ id: a.id, loggedIn: !authFailed.has(a.id) && await isLoggedIn(a) });
     return out;
   });
 
@@ -1651,7 +1785,11 @@ function registerIPC() {
     if (patch.refresh_interval  !== undefined && patch.refresh_interval !== prev) startPolling();
     // Tracked-window toggles change what the widget shows — tell it so it can
     // re-render its bars from the last data without waiting for the next poll.
-    const trackKeys = ['track_session', 'track_weekly', 'track_extra', 'track_fable', 'reset_alerts_enabled'];
+    const trackKeys = ['track_session', 'track_weekly', 'track_extra', 'track_fable', 'reset_alerts_enabled', 'check_for_updates'];
+    // Update alerts switched back on: look for a new version now rather than
+    // waiting for the daily check.
+    if (patch.check_for_updates === true && !availableUpdate) checkForUpdates(true);
+    else if (patch.check_for_updates === true && updateNotice()) widgetWin?.webContents.send('update-available', updateNotice());
     if (trackKeys.some(k => patch[k] !== undefined)) {
       if (widgetWin && !widgetWin.isDestroyed()) {
         widgetWin.webContents.send('config-changed', { ...cfg });
@@ -1669,10 +1807,10 @@ function registerIPC() {
   ipcMain.on('logout-account',  (_, id)        => logoutAccount(id));
   ipcMain.on('login-account',   async (_, id)  => {
     if (id && id !== cfg.active_account) await switchAccount(id);
-    navigateToLogin();
+    await loginActiveAccount();
   });
 
-  ipcMain.on('open-login',    () => navigateToLogin());
+  ipcMain.on('open-login',    () => loginActiveAccount());
   ipcMain.on('open-settings', () => createSettingsWindow());
   ipcMain.on('close-settings',() => settingsWin?.close());
   ipcMain.on('manual-refresh',      () => poll());
@@ -1709,6 +1847,10 @@ function registerIPC() {
     saveConfig();
   });
   ipcMain.on('dismiss-reset-alerts', (_, acctId, keys) => dismissResetAlerts(acctId, keys));
+  ipcMain.on('dismiss-update', (_, v) => {
+    if (typeof v === 'string') { cfg.update_dismissed = v; saveConfig(); }
+  });
+  ipcMain.on('open-update-page', () => shell.openExternal(GITHUB_RELEASES_URL));
   // ── External URL opener ──────────────────────────────────────────────────
   // After shell.openExternal() the browser takes focus. On Windows, that can
   // drop the Electron window's "topmost" z-order even though alwaysOnTop is

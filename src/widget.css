@@ -587,6 +587,10 @@ html, body {
 .reset-banner.hidden { display: none; }
 .reset-banner-text { flex: 1; min-width: 0; }
 .reset-banner-text div + div { margin-top: 3px; }
+.banner-link { color: #cfe3fa; text-decoration: underline; cursor: pointer; }
+.banner-link:hover { color: #fff; }
+.banner-row-x { margin-left: 6px; font-size: 10px; color: #cfe3fa; opacity: 0.75; text-decoration: none; cursor: pointer; }
+.banner-row-x:hover { opacity: 1; color: #fff; }
 .reset-banner-x {
   flex-shrink: 0;
   background: none;
@@ -611,6 +615,7 @@ html, body {
 }
 .reset-held.hidden { display: none; }
 .reset-held .reset-kind { color: #8fbcf0; font-weight: 600; }
+.reset-held .reset-soon { color: var(--warn); }
 
 /* ── State messages ──────────────────────────────────────────────────────── */
 .state-overlay {
