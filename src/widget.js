@@ -12,6 +12,7 @@ let fableResetsAt    = null;
 let bannerTimer      = null;
 let viewMode         = 'bars'; // always starts as 'bars' on every launch
 let lastData         = null;   // last successful usage payload — re-rendered when toggles change
+let resetBannerShown = undefined;  // banner state at the last render (undefined until first data)
 
 // ── DOM refs ──────────────────────────────────────────────────────────────
 const sFill       = document.getElementById('s-fill');
@@ -33,6 +34,9 @@ const barFable    = document.getElementById('bar-fable');
 const barExtra    = document.getElementById('bar-extra');
 const noBars      = document.getElementById('no-bars');
 const limitBanner = document.getElementById('limit-banner');
+const resetBanner = document.getElementById('reset-banner');
+const resetBannerText = document.getElementById('reset-banner-text');
+const resetHeldEl = document.getElementById('reset-held');
 const statusEl    = document.getElementById('status');
 const timeEl      = document.getElementById('last-update');
 const ctxMenu     = document.getElementById('ctx');
@@ -68,6 +72,7 @@ window.claude.onLoginSuccess(() => setStatus('Connected ✓', 'ok'));
 // last data immediately instead of waiting for the next poll.
 window.claude.onConfigChanged(newCfg => {
   cfg = newCfg;
+  if (cfg.reset_alerts_enabled === false && lastData) lastData.resetAlerts = [];
   renderBars();
   renderAccountUI();
 });
@@ -324,6 +329,15 @@ function renderBars() {
   // Untracked windows shouldn't raise the limit banner either
   updateLimitBanner(showS ? s : null, showW ? w : null, showF ? fable : null);
 
+  renderResets(d.resetHeld || [], d.resetAlerts || []);
+
+  // When the reset banner appears or goes away, the window grows or shrinks
+  // from the TOP so its bottom edge stays put. The first render with data is
+  // a normal resize, so a banner present at launch doesn't shift the widget.
+  const bannerNow    = !resetBanner.classList.contains('hidden');
+  const anchorBottom = resetBannerShown !== undefined && bannerNow !== resetBannerShown;
+  if (lastData || resetBannerShown !== undefined) resetBannerShown = bannerNow;
+
   const visible = [showS, showW, showF, showE].filter(Boolean).length;
   noBars.classList.toggle('hidden', visible !== 0);
   // Each bar is really ~66px tall with its reset line, so 130 + 50/bar ran
@@ -332,8 +346,42 @@ function renderBars() {
   const barsBottom = document.querySelector('#view-bars .bars').getBoundingClientRect().bottom;
   const footerH    = window.innerHeight - document.querySelector('.footer').getBoundingClientRect().top;
   const needed     = Math.ceil(barsBottom + footerH + 6);
-  window.claude.resizeForBars(Math.max(visible === 0 ? 170 : 130 + 50 * visible, needed));
+  window.claude.resizeForBars(Math.max(visible === 0 ? 170 : 130 + 50 * visible, needed), anchorBottom);
 }
+
+// ── Limit resets ──────────────────────────────────────────────────────────
+// Held resets: one line per kind below the bars ("Fable reset ×2 · expires
+// Mar 9, 2027"). Alerts: the banner above the bars. Built with textContent —
+// the text comes from API data and must never be parsed as markup.
+function renderResets(held, alerts) {
+  resetHeldEl.innerHTML = '';
+  for (const line of held) {
+    const row  = document.createElement('div');
+    const dot  = line.indexOf(' · ');
+    const kind = document.createElement('span');
+    kind.className   = 'reset-kind';
+    kind.textContent = dot >= 0 ? line.slice(0, dot) : line;
+    row.appendChild(kind);
+    if (dot >= 0) row.appendChild(document.createTextNode(line.slice(dot)));
+    resetHeldEl.appendChild(row);
+  }
+  resetHeldEl.classList.toggle('hidden', held.length === 0);
+
+  resetBannerText.innerHTML = '';
+  for (const a of alerts) {
+    const row = document.createElement('div');
+    row.textContent = a.text;
+    resetBannerText.appendChild(row);
+  }
+  resetBanner.classList.toggle('hidden', alerts.length === 0);
+}
+
+document.getElementById('reset-banner-x').addEventListener('click', () => {
+  const alerts = (lastData && lastData.resetAlerts) || [];
+  if (alerts.length) window.claude.dismissResetAlerts(lastData.accountId, alerts.map(a => a.key));
+  if (lastData) lastData.resetAlerts = [];
+  renderBars();   // hides the banner and shrinks the window back
+});
 
 function setBar(which, frac) {
   const fill = which === 's' ? sFill : which === 'w' ? wFill : fFill;

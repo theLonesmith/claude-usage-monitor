@@ -67,6 +67,13 @@
     <!-- Limit-reached banner (sits above both views, always visible when triggered) -->
     <div class="limit-banner hidden" id="limit-banner"></div>
 
+    <!-- Limit-reset alert banner: a new reset arrived or one is about to expire.
+         Dismissing it hides it for good and the window shrinks back. -->
+    <div class="reset-banner hidden" id="reset-banner">
+      <div class="reset-banner-text" id="reset-banner-text"></div>
+      <button class="reset-banner-x" id="reset-banner-x" title="Dismiss">✕</button>
+    </div>
+
     <!-- ── View wrapper: both panels overlay the same space ──────── -->
     <div class="view-wrapper">
 
@@ -116,6 +123,9 @@
             <div class="track"><div class="fill" id="e-fill"></div></div>
             <div class="bar-footer"><span class="bar-reset" id="e-credits"></span></div>
           </div>
+
+          <!-- Unused limit resets the account holds (hidden when none) -->
+          <div class="reset-held hidden" id="reset-held"></div>
 
         </div><!-- /bars -->
       </div><!-- /view-bars -->

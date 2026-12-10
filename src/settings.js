@@ -14,6 +14,7 @@ const trackExtra   = document.getElementById('track-extra');
 
 const notifEnabled = document.getElementById('notif-enabled');
 const notifThresh  = document.getElementById('notif-thresholds');
+const resetAlerts  = document.getElementById('reset-alerts');
 
 const sWarn        = document.getElementById('s-warn');
 const sDanger      = document.getElementById('s-danger');
@@ -173,6 +174,7 @@ function applyConfig(cfg) {
 
   notifEnabled.checked = cfg.notifications_enabled;
   notifThresh.classList.toggle('disabled', !cfg.notifications_enabled);
+  resetAlerts.checked  = cfg.reset_alerts_enabled !== false;
 
   sWarn.value   = cfg.session_warn_pct;
   sDanger.value = cfg.session_danger_pct;
@@ -225,6 +227,11 @@ function bindAll(cfg, version) {
   notifEnabled.addEventListener('change', async () => {
     await window.claude.saveConfig({ notifications_enabled: notifEnabled.checked });
     notifThresh.classList.toggle('disabled', !notifEnabled.checked);
+  });
+
+  // Limit-reset banner in the widget
+  resetAlerts.addEventListener('change', async () => {
+    await window.claude.saveConfig({ reset_alerts_enabled: resetAlerts.checked });
   });
 
   // Threshold sliders — save on input

@@ -85,6 +85,8 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
 - **One-click login** — logs in to Claude.ai directly inside the app
 - **Automatic update alerts** — lets you know when a new version is available (toggle in Settings)
 - **Rides out network blips** — a slow or dropped connection is retried automatically, and your last usage numbers stay on screen instead of going blank *(new in 1.0.4)*
+- **Limit resets** — see the free limit resets your account holds (weekly or Fable), how many you have, and when they expire, right under the usage bars *(new in 1.0.6)*
+- **Reset alerts** — a banner at the top of the widget when a new reset arrives or an unused one has 3 days left; dismiss it with ✕ and it's gone for good. The widget grows and shrinks from the top, so its bottom edge stays where you put it *(new in 1.0.6)*
 
 ---
 
@@ -116,6 +118,7 @@ Just download the `.exe` installer and run it. No Node.js, no terminal, nothing 
 | Session critical % | Red bar + toast threshold (default 95%) |
 | Weekly warning % | Same thresholds for the 7-day bar |
 | Weekly critical % | |
+| Limit Reset Alerts | Banner in the widget when a new limit reset arrives or an unused one has 3 days left |
 | Always on Top | Keep widget above all other windows |
 | Launch on Startup | Auto-start with Windows |
 | Start Minimized | Start hidden to tray (only applies when Launch on Startup is on) |
@@ -175,7 +178,7 @@ Runs an embedded browser session logged into Claude.ai and reads your usage data
 
 ## Found a Bug?
 
-[Email Me](mailto:hello@lonesmith.com?subject=Bug%20Report%20%E2%80%94%20Claude%20Usage%20Monitor&body=App%20Version%3A%20v1.0.5%0AWindows%20Version%3A%20%0A%0ASteps%20to%20reproduce%3A%0A1.%20%0A2.%20%0A%0AExpected%20behavior%3A%0A%0A%0AWhat%20actually%20happened%3A%0A%0A%0A(Attach%20a%20screenshot%20if%20helpful)) with your Windows version and a description of what happened.
+[Email Me](mailto:hello@lonesmith.com?subject=Bug%20Report%20%E2%80%94%20Claude%20Usage%20Monitor&body=App%20Version%3A%20v1.0.6%0AWindows%20Version%3A%20%0A%0ASteps%20to%20reproduce%3A%0A1.%20%0A2.%20%0A%0AExpected%20behavior%3A%0A%0A%0AWhat%20actually%20happened%3A%0A%0A%0A(Attach%20a%20screenshot%20if%20helpful)) with your Windows version and a description of what happened.
 
 ---
 

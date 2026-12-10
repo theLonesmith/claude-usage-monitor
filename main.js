@@ -4,7 +4,7 @@
 
 const {
   app, BrowserWindow, Tray, Menu, ipcMain,
-  Notification, shell, nativeImage, session, dialog,
+  Notification, shell, nativeImage, session, dialog, screen,
 } = require('electron');
 const path = require('path');
 const fs   = require('fs');
@@ -64,6 +64,8 @@ const DEFAULTS = {
   refresh_interval:      60,
   history_view:          '8h',    // renamed from '24h' (the label was always "8h")
   check_for_updates:     true,    // check GitHub releases on startup
+  reset_alerts_enabled:  true,    // in-widget banner for new / expiring limit resets
+  reset_state:           {},      // { <accountId>: { seen: [grantId], dismissed: ['new:<id>' | 'expiry:<id>'] } }
   onboarding_shown:      false,   // one-time welcome screen after first login
 };
 
@@ -487,7 +489,9 @@ async function fetchUsage(ses, orgId, acctId) {
     return { data: mockUsageFor(acctId), err: null };
   }
   try {
-    const r = await apiFetch(ses, `https://claude.ai/api/organizations/${orgId}/usage`);
+    // cedar_ember=1 asks claude.ai to include the account's limit-reset grants
+    // (the "Limit resets" list on its Usage settings page) in the same payload.
+    const r = await apiFetch(ses, `https://claude.ai/api/organizations/${orgId}/usage?cedar_ember=1`);
     if (r.status === 403) return { data: null, err: '403' };
     return { data: await r.json(), err: null };
   } catch (e) { return { data: null, err: e.message }; }
@@ -707,6 +711,130 @@ function parseUsage(raw) {
   if (w !== null) w = Math.max(0, Math.min(1, w));
 
   return { s, w, fable, resets, weeklyResets, extraUsage, sessionResetsAt, weeklyResetsAt };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  Limit resets
+//
+//  claude.ai hands out free limit resets (a weekly reset, or a model reset such
+//  as "Fable reset") that the user applies from the Usage settings page. The
+//  /usage payload lists them under cedar_ember.grants when requested with
+//  ?cedar_ember=1. Each grant looks like:
+//    { id, label, type: "weekly" | "full", resets_left, resets_total,
+//      ends_at, usable_now, ... }
+//  The monitor only DISPLAYS held resets; it never applies one.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const RESET_EXPIRY_WARN_MS = 3 * 864e5;   // warn when an unused reset has < 3 days left
+
+// Unused, unexpired resets in the payload, one entry per grant.
+function parseResetGrants(raw) {
+  const ce = raw && raw.cedar_ember;
+  if (!ce || !Array.isArray(ce.grants)) return [];
+  const now = Date.now();
+  const out = [];
+  for (const g of ce.grants) {
+    if (!g || typeof g !== 'object' || !g.id) continue;
+    const left   = +g.resets_left || 0;
+    const endsMs = g.ends_at ? Date.parse(g.ends_at) : NaN;
+    if (left <= 0) continue;
+    if (!isNaN(endsMs) && endsMs <= now) continue;
+    // Weekly grants say so in their type; model resets name the model in their
+    // label ("...one Fable reset for Max..."), so a future model shows its name.
+    let kind = 'Limit';
+    if (g.type === 'weekly') kind = 'Weekly';
+    else {
+      const m = String(g.label || '').match(/\b(Fable|Opus|Sonnet|Haiku)\b/i);
+      if (m) kind = m[1][0].toUpperCase() + m[1].slice(1).toLowerCase();
+    }
+    out.push({ id: String(g.id), kind, left, endsAt: isNaN(endsMs) ? null : g.ends_at });
+  }
+  return out;
+}
+
+// "Mar 9, 2027" / "Dec 14" / "today at 4:00 PM" / "tomorrow at 1:59 AM"
+function expiryStr(isoStr) {
+  if (!isoStr) return '';
+  const dt  = new Date(isoStr);
+  const now = new Date();
+  const time = dt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  const dayDiff = Math.round(
+    (new Date(dt.getFullYear(), dt.getMonth(), dt.getDate()) -
+     new Date(now.getFullYear(), now.getMonth(), now.getDate())) / 864e5);
+  if (dayDiff === 0) return `today at ${time}`;
+  if (dayDiff === 1) return `tomorrow at ${time}`;
+  const opts = { month: 'short', day: 'numeric' };
+  if (dt.getFullYear() !== now.getFullYear()) opts.year = 'numeric';
+  return dt.toLocaleDateString([], opts);
+}
+
+// One summary line per reset kind for the panel, weekly first:
+//   "Fable reset ×2 · expires Mar 9, 2027"
+function resetSummaryLines(grants) {
+  const groups = new Map();
+  for (const g of grants) {
+    const e = groups.get(g.kind) || { kind: g.kind, count: 0, ends: [] };
+    e.count += g.left;
+    if (g.endsAt) e.ends.push(g.endsAt);
+    groups.set(g.kind, e);
+  }
+  return [...groups.values()]
+    .sort((a, b) => (b.kind === 'Weekly') - (a.kind === 'Weekly'))
+    .map(e => {
+      const ends  = e.ends.sort((a, b) => Date.parse(a) - Date.parse(b));
+      const mixed = new Set(ends.map(x => expiryStr(x))).size > 1;
+      const exp   = ends.length ? ` · ${mixed ? 'first expires' : 'expires'} ${expiryStr(ends[0])}` : '';
+      return `${e.kind} reset${e.count > 1 ? ` ×${e.count}` : ''}${exp}`;
+    });
+}
+
+// Banner alerts for the active account: a held reset that wasn't there before
+// ("new"), and a held reset with under 3 days left ("expiry"). Each alert has a
+// key the user dismisses once, for good. The first time an account is seen,
+// the resets it already holds are recorded without raising "new" alerts.
+function resetAlertsFor(acct, grants) {
+  if (!cfg.reset_state || typeof cfg.reset_state !== 'object') cfg.reset_state = {};
+  let st = cfg.reset_state[acct.id];
+  let changed = false;
+  const firstLook = !st;
+  if (firstLook) { st = { seen: [], dismissed: [] }; cfg.reset_state[acct.id] = st; changed = true; }
+  for (const g of grants) {
+    if (st.seen.includes(g.id)) continue;
+    st.seen.push(g.id);
+    if (firstLook) st.dismissed.push(`new:${g.id}`);
+    changed = true;
+  }
+  if (changed) saveConfig();
+
+  if (!cfg.reset_alerts_enabled) return [];
+  const now = Date.now();
+  const alerts = [];
+  for (const g of grants) {
+    const exp = expiryStr(g.endsAt);
+    if (!st.dismissed.includes(`new:${g.id}`)) {
+      alerts.push({
+        key:  `new:${g.id}`,
+        text: `New ${g.kind} reset available${g.left > 1 ? ` (×${g.left})` : ''}${exp ? ` · expires ${exp}` : ''}`,
+      });
+    }
+    if (g.endsAt && Date.parse(g.endsAt) - now <= RESET_EXPIRY_WARN_MS &&
+        !st.dismissed.includes(`expiry:${g.id}`)) {
+      alerts.push({
+        key:  `expiry:${g.id}`,
+        text: `Unused ${g.kind} reset expires ${exp}` +
+              (/^(today|tomorrow)/.test(exp) ? '' : ` (in ${Math.max(2, Math.round((Date.parse(g.endsAt) - now) / 864e5))} days)`),
+      });
+    }
+  }
+  return alerts;
+}
+
+function dismissResetAlerts(acctId, keys) {
+  if (!Array.isArray(keys) || !keys.length) return;
+  if (!cfg.reset_state || typeof cfg.reset_state !== 'object') cfg.reset_state = {};
+  const st = cfg.reset_state[acctId] || (cfg.reset_state[acctId] = { seen: [], dismissed: [] });
+  for (const k of keys) if (typeof k === 'string' && !st.dismissed.includes(k)) st.dismissed.push(k);
+  saveConfig();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -969,6 +1097,10 @@ async function poll() {
     console.log(JSON.stringify(data, null, 2));
   }
 
+  const resetGrants = parseResetGrants(data);
+  const resetHeld   = resetSummaryLines(resetGrants);
+  const resetAlerts = resetAlertsFor(acct, resetGrants);
+
   const newPoint = appendHistory(s, w);
   maybeNotify(s, w);
 
@@ -984,7 +1116,7 @@ async function poll() {
 
   widgetWin?.webContents.send('usage-update', {
     status: 'ok', s, w, fable, resets, weeklyResets, extraUsage,
-    sessionResetsAt, weeklyResetsAt,
+    sessionResetsAt, weeklyResetsAt, resetHeld, resetAlerts,
     accountId: acct.id,
     updatedAt: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     point: newPoint,   // single new sample (or null) — renderer appends locally
@@ -1469,6 +1601,7 @@ async function removeAccount(id) {
   }
 
   cfg.accounts = cfg.accounts.filter(a => a.id !== id);
+  if (cfg.reset_state) delete cfg.reset_state[id];
   // Always keep at least one account slot so the app has somewhere to log in
   if (cfg.accounts.length === 0) {
     cfg.accounts.push({ id: 'default', label: 'Account 1', email: '', partition: 'claude', org_id: '' });
@@ -1518,7 +1651,7 @@ function registerIPC() {
     if (patch.refresh_interval  !== undefined && patch.refresh_interval !== prev) startPolling();
     // Tracked-window toggles change what the widget shows — tell it so it can
     // re-render its bars from the last data without waiting for the next poll.
-    const trackKeys = ['track_session', 'track_weekly', 'track_extra', 'track_fable'];
+    const trackKeys = ['track_session', 'track_weekly', 'track_extra', 'track_fable', 'reset_alerts_enabled'];
     if (trackKeys.some(k => patch[k] !== undefined)) {
       if (widgetWin && !widgetWin.isDestroyed()) {
         widgetWin.webContents.send('config-changed', { ...cfg });
@@ -1560,7 +1693,22 @@ function registerIPC() {
   // ── Dynamic widget height (bars view) ────────────────────────────────────
   // Renderer sends this when extra-usage bar appears or disappears so the
   // window snaps to the minimum height needed — no wasted empty space.
-  ipcMain.on('resize-for-bars', (_, h) => resizeWidget(340, h));
+  // anchorBottom: the reset banner appeared or was dismissed. Keep the
+  // widget's bottom edge where it is and move the top instead, so the panel
+  // never drifts away from where the user parked it. The new position is
+  // saved so the next launch opens at the same place.
+  ipcMain.on('resize-for-bars', (_, h, anchorBottom) => {
+    if (!anchorBottom || !widgetWin || widgetWin.isDestroyed()) { resizeWidget(340, h); return; }
+    const [x, y]   = widgetWin.getPosition();
+    const [, oldH] = widgetWin.getSize();
+    const area     = screen.getDisplayMatching(widgetWin.getBounds()).workArea;
+    const newY     = Math.max(area.y, y + oldH - h);
+    resizeWidget(340, h);
+    widgetWin.setPosition(x, newY);
+    cfg.win_x = x; cfg.win_y = newY;
+    saveConfig();
+  });
+  ipcMain.on('dismiss-reset-alerts', (_, acctId, keys) => dismissResetAlerts(acctId, keys));
   // ── External URL opener ──────────────────────────────────────────────────
   // After shell.openExternal() the browser takes focus. On Windows, that can
   // drop the Electron window's "topmost" z-order even though alwaysOnTop is

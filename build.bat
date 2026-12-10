@@ -75,7 +75,7 @@ echo   Build complete!
 echo  ======================================
 echo.
 echo  Your installer is in the dist\ folder:
-echo    Claude Usage Monitor Setup 1.0.5.exe
+echo    Claude Usage Monitor Setup 1.0.6.exe
 echo.
 echo  Share that single file — users just double-click it to install.
 echo  No Node.js, no zip, no extra files needed.
